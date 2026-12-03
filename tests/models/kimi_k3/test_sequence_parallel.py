@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -12,8 +12,10 @@ from torch import nn
 from vllm.config import ParallelConfig
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.models.common.ops import sequence_parallel as sp_ops
+from vllm.models.common.ops.model_sp_adapter import SPRuntime
 from vllm.models.kimi_k3.nvidia import model as kimi_model
 from vllm.models.kimi_k3.nvidia import mtp as kimi_mtp
+from vllm.models.kimi_k3.nvidia import sp_adapter as kimi_sp_adapter
 from vllm.platforms import current_platform
 
 
@@ -52,10 +54,21 @@ class _Projection(nn.Module):
         )
 
 
-class _SequenceParallelMTPBlock:
+class _IdentityAttention(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.o_proj = SimpleNamespace(reduce_results=True)
+
+    def forward(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        return hidden_states
+
+
+class _SequenceParallelMTPBlock(nn.Module):
     use_sequence_parallel = True
 
-    def __call__(
+    def forward(
         self,
         *,
         positions: torch.Tensor,
@@ -68,17 +81,17 @@ class _SequenceParallelMTPBlock:
 
 def _mock_sequence_parallel_collectives(monkeypatch):
     monkeypatch.setattr(
-        kimi_model,
+        kimi_sp_adapter,
         "sp_reduce_scatter",
         lambda tensor: tensor.chunk(2, dim=0)[0],
     )
     monkeypatch.setattr(
-        kimi_model,
+        kimi_sp_adapter,
         "sp_shard",
         lambda tensor: torch.nn.functional.pad(tensor, (0, 0, 0, 1))[:2],
     )
     monkeypatch.setattr(
-        kimi_model,
+        kimi_sp_adapter,
         "sp_all_gather",
         lambda tensor: torch.cat([tensor, tensor], dim=0),
     )
@@ -142,17 +155,14 @@ def test_kimi_decoder_layer_keeps_moe_states_sequence_sharded(monkeypatch):
     layer.input_layernorm = _IdentityNorm()
     layer.post_attention_layernorm = _IdentityNorm()
     layer.mlp = _RecordingMoE()
-    monkeypatch.setattr(
-        layer,
-        "_run_self_attn",
-        MethodType(lambda self, positions, hidden_states: hidden_states, layer),
-    )
+    layer.self_attn = _IdentityAttention()
 
     _mock_sequence_parallel_collectives(monkeypatch)
+    kimi_sp_adapter.KimiK3SPAdapter().configure(layer, SPRuntime(lambda: 3))
 
     positions = torch.arange(3)
     full_hidden_states = torch.arange(6, dtype=torch.float32).view(3, 2)
-    hidden_states = kimi_model.sp_shard(full_hidden_states)
+    hidden_states = kimi_sp_adapter.sp_shard(full_hidden_states)
     hidden_states, prefix_sum, residual = layer(
         positions=positions,
         hidden_states=hidden_states,
@@ -189,13 +199,10 @@ def test_kimi_attn_residual_states_stay_sequence_sharded(monkeypatch):
     layer.self_attention_res_proj = _Projection()
     layer.mlp_res_proj = _Projection()
     layer.mlp = _RecordingMoE()
-    monkeypatch.setattr(
-        layer,
-        "_run_self_attn",
-        MethodType(lambda self, positions, hidden_states: hidden_states, layer),
-    )
+    layer.self_attn = _IdentityAttention()
 
     _mock_sequence_parallel_collectives(monkeypatch)
+    kimi_sp_adapter.KimiK3SPAdapter().configure(layer, SPRuntime(lambda: 3))
     monkeypatch.setattr(
         kimi_model,
         "attn_res",
@@ -204,7 +211,9 @@ def test_kimi_attn_residual_states_stay_sequence_sharded(monkeypatch):
         ),
     )
 
-    prefix_sum = kimi_model.sp_shard(torch.arange(6, dtype=torch.float32).view(3, 2))
+    prefix_sum = kimi_sp_adapter.sp_shard(
+        torch.arange(6, dtype=torch.float32).view(3, 2)
+    )
     block_residual = torch.zeros(2, 1, 2)
     hidden_states, prefix_sum, block_residual = layer(
         positions=torch.arange(3),
@@ -239,15 +248,16 @@ def test_kimi_mtp_restores_sequence_parallel_output(monkeypatch):
         lambda positions, inputs_embeds, *args: inputs_embeds,
     )
     monkeypatch.setattr(
-        kimi_mtp,
+        kimi_sp_adapter,
         "sp_shard",
         lambda tensor: torch.nn.functional.pad(tensor, (0, 0, 0, 1))[:2],
     )
     monkeypatch.setattr(
-        kimi_mtp,
+        kimi_sp_adapter,
         "sp_all_gather",
         lambda tensor: torch.cat([tensor, tensor], dim=0),
     )
+    kimi_sp_adapter.KimiK3SPAdapter().configure(layer, SPRuntime(lambda: 3))
 
     inputs_embeds = torch.arange(6, dtype=torch.float32).view(3, 2)
     logits_hidden_states, hidden_states = layer(
