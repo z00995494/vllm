@@ -16,7 +16,6 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
-from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.fused_moe import (
@@ -92,12 +91,6 @@ from vllm.model_executor.models.utils import (
     spec_decode_needs_target_embed,
 )
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
-from vllm.models.common.ops.sequence_parallel import (
-    sp_all_gather,
-    sp_padding_mask,
-    sp_reduce_scatter,
-    sp_shard,
-)
 from vllm.models.kimi_k3.common.dsa_cache import packed_dsa_block_size
 from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
 from vllm.models.kimi_k3.nvidia.gqa_draft import GQADraftKVCacheGrouping
@@ -210,11 +203,11 @@ class KimiMLP(nn.Module):
     its own token shard.
 
     With `VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT` the weights are TP-sharded
-    instead. A rank then holds only a slice of the intermediate dim, so it
-    cannot finish its own tokens alone: `forward` all-gathers the full token
-    set, computes this rank's partial, and reduce-scatters. The reduce-scatter
-    sums across TP and restores the sequence sharding in one collective, so the
-    block still ends with one collective per direction.
+    instead. A rank then holds only a slice of the intermediate dim, so the SP
+    adapter all-gathers the full token set before this block and reduce-scatters
+    its output. The reduce-scatter sums across TP and restores the sequence
+    sharding in one collective, so the block still ends with one collective per
+    direction.
     """
 
     def __init__(
@@ -254,8 +247,8 @@ class KimiMLP(nn.Module):
             hidden_size,
             bias=False,
             quant_config=quant_config,
-            # Sharded sequence parallel reduces via the reduce-scatter in
-            # forward(), which also restores the sequence sharding.
+            # The SP adapter reduce-scatters sharded sequence-parallel output,
+            # which also restores the sequence sharding.
             reduce_results=False if self.shard_sequence_parallel else reduce_results,
             disable_tp=replicate,
             prefix=f"{prefix}.down_proj",
@@ -289,12 +282,6 @@ class KimiMLP(nn.Module):
             )
 
     def forward(self, x):
-        if self.shard_sequence_parallel:
-            # Each rank holds a weight shard but only its own tokens, so it
-            # cannot finish those tokens alone: gather the full token set,
-            # compute this rank's partial for all of them, then reduce-scatter,
-            # which sums across TP and restores the sequence sharding.
-            x = sp_all_gather(x)
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
 
@@ -302,8 +289,6 @@ class KimiMLP(nn.Module):
             return self.gemm_rs_ar.apply(x, self.down_proj)
 
         x, _ = self.down_proj(x)
-        if self.shard_sequence_parallel:
-            x = sp_reduce_scatter(x)
         return x
 
 
@@ -782,9 +767,6 @@ class KimiDecoderLayer(nn.Module):
                     run_gemm_rs_ar=run_gemm_rs_ar,
                 )
 
-        if self.use_sequence_parallel:
-            self.self_attn.o_proj.reduce_results = False
-
         if self.is_moe_layer:
             self.block_sparse_moe = KimiMoE(
                 config=config,
@@ -928,20 +910,8 @@ class KimiDecoderLayer(nn.Module):
         )
         assert hidden_states is not None
 
-        M = None
-        if self.use_sequence_parallel:
-            hidden_states = sp_all_gather(hidden_states)
-            # Remove SP padding before attention.
-            hidden_states = hidden_states[: positions.shape[0]]
-            M = hidden_states.shape[0]
-
         # Attention.
         hidden_states = self._run_self_attn(positions, hidden_states)
-
-        # GEMM-RS returns the local sequence shard; standard O-proj preserves M.
-        if self.use_sequence_parallel and hidden_states.shape[0] == M:
-            # Add SP padding if needed, and then perform reduce scatter.
-            hidden_states = sp_reduce_scatter(hidden_states)
 
         hidden_states, prefix_sum, residual = self._post_attn_norm(
             hidden_states, residual, prefix_sum
@@ -1209,16 +1179,6 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             residual = intermediate_tensors["residual"]
         assert hidden_states is not None
 
-        full_num_tokens = positions.shape[0]
-        if self.use_sequence_parallel:
-            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
-                forward_context = get_forward_context()
-                forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
-                )
-            hidden_states = sp_shard(hidden_states)
-            assert residual is None, "Currently, SP is not supported with PP"
-
         # sharded aux hidden states when sp is enabled
         aux_hidden_states: list[torch.Tensor] = []
         if (
@@ -1298,21 +1258,6 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             )
         else:
             hidden_states = hidden_states + residual
-
-        if self.use_sequence_parallel:
-            if aux_hidden_states:
-                hidden_size = hidden_states.shape[-1]
-                packed_hidden_states = torch.cat(
-                    [hidden_states, *aux_hidden_states], dim=-1
-                )
-                packed_hidden_states = sp_all_gather(packed_hidden_states)
-                packed_hidden_states = packed_hidden_states[:full_num_tokens]
-                hidden_states, *aux_hidden_states = packed_hidden_states.split(
-                    hidden_size, dim=-1
-                )
-            else:
-                hidden_states = sp_all_gather(hidden_states)
-                hidden_states = hidden_states[:full_num_tokens]
 
         # NOTE: the final norm is applied in compute_logits instead of here, so
         # the MTP draft model receives the pre-norm hidden states.

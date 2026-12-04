@@ -29,9 +29,11 @@ elif current_platform.is_rocm():
     from .amd.mtp import KimiK3MTP  # type: ignore[assignment]
 elif current_platform.is_xpu():
     from .amd.linear import KimiLinearForCausalLM  # type: ignore[assignment]
+    from .nvidia import sp_adapter as _sp_adapter  # noqa: F401
     from .nvidia.model import KimiK3ForConditionalGeneration
     from .nvidia.mtp import KimiK3MTP
 else:
+    from .nvidia import sp_adapter as _sp_adapter  # noqa: F401
     from .nvidia.model import KimiK3ForConditionalGeneration, KimiLinearForCausalLM
     from .nvidia.mtp import KimiK3MTP
 
